@@ -122,7 +122,7 @@ class ReportingTests(unittest.TestCase):
         rows = sheet_rows(output, 3)
         self.assertEqual(len(rows), 4)
         self.assertEqual(rows[1][8:12], ["8", "10", "2", "80.0"])
-        self.assertTrue(all(row[-1] for row in rows[1:]))
+        self.assertTrue(all(row[rows[0].index("Collected UTC")] for row in rows[1:]))
         self.assertIn("Disabled subscription", str(sheet_rows(output, 5)))
         self.assertIn("Unsupported quota provider", str(sheet_rows(output, 5)))
         self.assertIn("Microsoft.Custom", str(sheet_rows(output, 6)))
@@ -174,6 +174,27 @@ class ReportingTests(unittest.TestCase):
         output = io.BytesIO()
         self.app.reports.workbook(job["id"], output)
         self.assertEqual(len(sheet_rows(output, 3)), 2)
+
+    def test_missing_quota_registration_does_not_block_independent_paas_readers(self):
+        visited = []
+        def quotas(context):
+            visited.append((context["provider"], context["region"]))
+            if context["provider"] != "Microsoft.Sql":
+                raise app.AppError("MissingRegistration: Microsoft.Quota is not registered.", 502)
+            return {"rows": [self.app.paas.row(context, "ServerQuota", "SQL server quota", 1, 100)], "warning": None}
+        catalog = {"regions": [{"name": region, "label": region} for region in ("eastus", "westus")],
+                   "providers": ["Microsoft.Compute", "Microsoft.Network", "Microsoft.Sql"]}
+        with patch.object(self.app, "subscriptions", return_value=self.subscriptions()[:1]), \
+                patch.object(self.app, "catalog", return_value=catalog), \
+                patch.object(self.app, "quotas", side_effect=quotas):
+            self.app.reports.start({"subscriptions": [SUB], "regions": ["eastus", "westus"],
+                                    "providers": ["Microsoft.Compute", "Microsoft.Network", "Microsoft.Sql"]})
+            meta = self.wait_for_report()
+        self.assertEqual(visited[0], ("Microsoft.Compute", "eastus"))
+        self.assertEqual(set(visited[1:]), {("Microsoft.Sql", "eastus"), ("Microsoft.Sql", "westus")})
+        self.assertEqual((meta["completedScopes"], meta["totalScopes"], meta["blockedScopes"], meta["quotaCount"]),
+                         (6, 6, 3, 2))
+        self.assertEqual(meta["status"], "Completed with gaps")
 
     def test_catalog_errors_and_selected_subscription_mode_do_not_claim_success(self):
         with patch.object(self.app, "subscriptions", side_effect=self.subscriptions), \
@@ -260,18 +281,24 @@ class ReportingTests(unittest.TestCase):
         with self.assertRaises(ReportError):
             self.app.reports.results(meta["id"], {"offset": -1})
 
-    def test_known_unsupported_cosmos_quotas_are_reported_without_invalid_azure_calls(self):
+    def test_cosmos_fallback_records_counts_with_unknown_limits_and_coverage_warning(self):
         with patch.object(self.app, "subscriptions", return_value=self.subscriptions()[:1]), \
                 patch.object(self.app, "catalog", side_effect=self.catalog), \
-                patch.object(self.app, "quotas") as quotas:
+                patch("app.az", side_effect=lambda *args: [] if args[0] == "cosmosdb" else
+                      (_ for _ in ()).throw(app.AppError("BadRequest: unsupported", 502))) as command:
             self.app.reports.start({"subscriptions": [SUB], "regions": ["eastus"],
                                     "providers": ["Microsoft.DocumentDB"]})
             meta = self.wait_for_report()
-        quotas.assert_not_called()
         result = self.app.reports.results(meta["id"], {})
         self.assertEqual(meta["status"], "Completed with gaps")
-        self.assertEqual((meta["completedScopes"], meta["quotaCount"]), (1, 0))
-        self.assertIn("service-specific", result["issues"][0]["message"])
+        self.assertEqual((meta["completedScopes"], meta["quotaCount"]), (1, 1))
+        self.assertEqual(result["rows"][0]["measurementKind"], "Inventory")
+        self.assertIsNone(result["rows"][0]["limit"])
+        self.assertEqual(command.call_args_list[0].args[:2], ("quota", "list"))
+        output = io.BytesIO()
+        self.app.reports.workbook(meta["id"], output)
+        self.assertIn("Data source", sheet_rows(output, 3)[0])
+        self.assertIn("ARM resource inventory", sheet_rows(output, 3)[1])
 
     def test_quota_name_filter_limits_exported_rows_without_claiming_an_empty_api(self):
         def quotas(context):
@@ -286,6 +313,27 @@ class ReportingTests(unittest.TestCase):
         result = self.app.reports.results(meta["id"], {})
         self.assertEqual(meta["status"], "Completed")
         self.assertEqual([r["name"] for r in result["rows"]], ["cores"])
+
+    def test_informational_countdowns_have_no_utilization_in_alerts_or_excel(self):
+        def quotas(context):
+            rows = self.app.paas.usage_rows(
+                [{"name": "SubscriptionFreeDatabaseDaysLeft", "properties": {"currentValue": 365, "limit": 365}},
+                 {"name": "ServerQuota", "properties": {"currentValue": 90, "limit": 100}}],
+                context, "SQL")
+            return {"rows": rows, "warning": None}
+        with patch.object(self.app, "subscriptions", return_value=self.subscriptions()[:1]), \
+                patch.object(self.app, "catalog", side_effect=self.catalog), \
+                patch.object(self.app, "quotas", side_effect=quotas):
+            self.app.reports.start({"subscriptions": [SUB], "regions": ["eastus"], "providers": ["Microsoft.Sql"]})
+            meta = self.wait_for_report()
+        high = self.app.reports.results(meta["id"], {"high": "1"})
+        self.assertEqual((high["highCount"], high["total"]), (1, 1))
+        self.assertEqual(high["rows"][0]["name"], "ServerQuota")
+        output = io.BytesIO()
+        self.app.reports.workbook(meta["id"], output)
+        rows = sheet_rows(output, 3)
+        self.assertEqual(rows[1][10:12], [None, None])
+        self.assertEqual(rows[2][10:12], ["10", "90.0"])
 
 
 if __name__ == "__main__":

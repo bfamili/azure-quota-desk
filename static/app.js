@@ -9,18 +9,18 @@ const popular = {
   "Microsoft.App": ["Container Apps", "Managed environments"],
   "Microsoft.Storage": ["Storage accounts & ADLS Gen2", "Data Lake Storage"],
   "Microsoft.MachineLearningServices": ["Machine Learning", "ML compute"],
-  "Microsoft.Sql": ["SQL Database & Managed Instance", "SQL logical servers, elastic pools, Business Critical; quota-API coverage varies"],
+  "Microsoft.Sql": ["SQL Database & Managed Instance", "SQL logical servers, elastic pools, Business Critical; regional usage API + MI coverage checks"],
   "Microsoft.Web": ["App Service, Web Apps & Functions", "App Service plans, Function Apps; quota-API coverage varies"],
-  "Microsoft.Cache": ["Redis / Azure Cache for Redis", "Quota-API coverage varies"],
+  "Microsoft.Cache": ["Redis / Azure Cache for Redis", "Redis / Managed Redis resource counts when quota API is unavailable; limits remain unknown"],
   "Microsoft.Cdn": ["Front Door / CDN", "Quota-API coverage varies"],
   "Microsoft.Insights": ["Application Insights", "App Insights; quota-API coverage varies"],
-  "Microsoft.DocumentDB": ["Cosmos DB / MongoDB", "Not supported by this quota API; use Azure Portal or service-specific tooling"],
+  "Microsoft.DocumentDB": ["Cosmos DB / MongoDB", "Account usage API fallback; account-wide, not regional RU or subscription account quota"],
   "Microsoft.PowerBIDedicated": ["Power BI Embedded", "Quota-API coverage varies"],
   "Microsoft.Synapse": ["Azure Synapse workspaces", "Quota-API coverage varies"],
   "Microsoft.Databricks": ["Azure Databricks", "Quota-API coverage varies; VM-family limits may be under Compute"],
   "Microsoft.EventGrid": ["Event Grid", "Quota-API coverage varies"],
   "Microsoft.ServiceBus": ["Service Bus", "Quota-API coverage varies"],
-  "Microsoft.ContainerRegistry": ["Azure Container Registry", "ACR; quota-API coverage varies"],
+  "Microsoft.ContainerRegistry": ["Azure Container Registry", "ACR; per-registry usage fallback, read-only"],
 };
 const providerItems = (ids = []) => [...new Set([...Object.keys(popular), ...ids])].map((id) => ({
   id, label: popular[id]?.[0] || id.replace("Microsoft.", ""),
@@ -29,7 +29,7 @@ const providerItems = (ids = []) => [...new Set([...Object.keys(popular), ...ids
   Number(!common.includes(a.id)) - Number(!common.includes(b.id)) || a.label.localeCompare(b.label));
 const activeStatus = (status) => ["Queued", "Running", "Cancelling"].includes(status);
 const number = (v) => v == null ? "Unknown" : v.toLocaleString();
-const keyOf = (r) => [r.subscription, r.provider, r.region, r.name].join("|");
+const keyOf = (r) => [r.subscription, r.provider, r.region, r.source || "Microsoft.Quota", r.resourceId || "", r.name].join("|");
 const scopeOf = (r) => [r.subscription, r.provider, r.region].join("|");
 const regionName = (r) => r.regionLabel ? `${r.regionLabel} (${r.region})` : r.region;
 const state = { subscriptions: [], catalog: null, catalogSub: null, catalogVersion: 0, catalogPending: false,
@@ -280,8 +280,9 @@ function renderRows(rows = [...state.pageRows.values()]) {
   $("empty").hidden = rows.length > 0;
   $("quotaRows").innerHTML = rows.map((r) => {
     const key = keyOf(r), escaped = escapeHtml(key);
-    const percent = r.usage != null && r.limit > 0 ? `${Math.round(r.usage / r.limit * 100)}% used` : "";
-    return `<tr><td><input type="checkbox" aria-label="Select ${escapeHtml(r.label)}" data-row="${escaped}" ${state.selected.has(key) ? "checked" : ""} ${!r.requestable ? "disabled" : ""}></td><td><strong>${escapeHtml(r.label)}</strong><span class="scope-region">${escapeHtml(regionName(r))}</span><small>${escapeHtml(r.subscriptionName)}<br>Subscription ID: ${escapeHtml(r.subscription)}<br>${escapeHtml(r.provider)} / ${escapeHtml(r.name)}${!r.requestable ? "<br>Not eligible through this API" : ""}</small></td><td>${number(r.usage)}<span class="usage">${percent}</span></td><td>${number(r.limit)}<small>${escapeHtml(r.unit)}</small></td><td>${number(r.available)}</td><td><input type="number" step="1" min="${r.limit == null ? 1 : Math.floor(r.limit) + 1}" data-limit="${escaped}" value="${escapeHtml(state.drafts.get(key) || "")}" placeholder="New total" aria-label="New total limit for ${escapeHtml(r.label)}" ${!r.requestable ? "disabled" : ""}></td></tr>`;
+    const percent = r.utilizationApplicable !== false && r.usage != null && r.limit > 0 ? `${Math.round(r.usage / r.limit * 100)}% used` : "";
+    const provenance = `<br>Source: ${escapeHtml(r.source || "Microsoft.Quota")} · ${escapeHtml(r.measurementKind || "Quota")} · ${escapeHtml(r.metricScope || "Regional")}${r.resourceName ? `<br>Resource: ${escapeHtml(r.resourceName)} · ${escapeHtml(r.resourceId)}` : ""}${r.message ? `<br>${escapeHtml(r.message)}` : ""}`;
+    return `<tr><td><input type="checkbox" aria-label="Select ${escapeHtml(r.label)}" data-row="${escaped}" ${state.selected.has(key) ? "checked" : ""} ${!r.requestable ? "disabled" : ""}></td><td><strong>${escapeHtml(r.label)}</strong><span class="scope-region">${escapeHtml(regionName(r))}</span><small>${escapeHtml(r.subscriptionName)}<br>Subscription ID: ${escapeHtml(r.subscription)}<br>${escapeHtml(r.provider)} / ${escapeHtml(r.name)}${provenance}${!r.requestable ? "<br>Read-only / not eligible here; use service Portal or support." : ""}</small></td><td>${number(r.usage)}<span class="usage">${percent}</span></td><td>${number(r.limit)}<small>${escapeHtml(r.unit)}</small></td><td>${number(r.available)}</td><td><input type="number" step="1" min="${r.limit == null ? 1 : Math.floor(r.limit) + 1}" data-limit="${escaped}" value="${escapeHtml(state.drafts.get(key) || "")}" placeholder="New total" aria-label="New total limit for ${escapeHtml(r.label)}" ${!r.requestable ? "disabled" : ""}></td></tr>`;
   }).join("");
   const eligible = rows.filter((r) => r.requestable);
   $("selectVisible").checked = eligible.length > 0 && eligible.every((r) => state.selected.has(keyOf(r)));
@@ -331,6 +332,7 @@ async function downloadReport(id, button) {
 async function checkStatus() {
   const scope = state.scopes.get($("statusScope").value);
   if (!scope) return notice("View quota results first to choose an approval-status scope.", true);
+  if (scope.source && scope.source !== "Microsoft.Quota") return notice("Service-specific results are read-only here. Check requests through the service Portal or Azure Support.", true);
   $("checkStatus").disabled = true; $("azureStatus").textContent = "Checking Azure…";
   const params = new URLSearchParams({ subscription: scope.subscription, provider: scope.provider, region: scope.region });
   try {

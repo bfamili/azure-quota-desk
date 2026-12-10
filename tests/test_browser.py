@@ -35,6 +35,11 @@ class BrowserTests(unittest.TestCase):
                 return [{"id": sub, "name": f"Sandbox {i} <safe>", "state": "Enabled", "isDefault": i == 0}
                         for i, sub in enumerate(SUBS)]
             if args[:1] == ("rest",):
+                if "/usages?" in args[-1]:
+                    return {"value": [{"name": "RegionalVCoreQuotaForSQLDBAndDW", "properties": {
+                        "displayName": "Regional vCore quota for SQLDB", "currentValue": 20, "limit": 100}},
+                        {"name": "SubscriptionFreeDatabaseDaysLeft", "properties": {
+                            "displayName": "Free database countdown", "currentValue": 365, "limit": 365}}]}
                 return {"value": [{"name": "eastus", "displayName": "East US"},
                                   {"name": "southeastasia", "displayName": "Southeast Asia"}]}
             if args[:2] == ("provider", "list"):
@@ -43,6 +48,8 @@ class BrowserTests(unittest.TestCase):
                 visited.append(args[args.index("--subscription") + 1])
                 if "Microsoft.Network" in args[-1]:
                     raise app.AppError("This provider is not supported in this test region.", 502)
+                if "Microsoft.Sql" in args[-1]:
+                    raise app.AppError("BadRequest: Unsupported by Microsoft.Quota", 502)
                 if "Microsoft.MachineLearningServices" in args[-1]:
                     if CONTEXT.cancel.wait(timeout=10):
                         raise ReportCancelled("Read cancelled.")
@@ -58,6 +65,8 @@ class BrowserTests(unittest.TestCase):
                         {"name": "fixedLimit", "usages": {"value": 1}}]
             if args[:2] == ("quota", "show"):
                 return quota()
+            if args[:2] == ("resource", "list"):
+                return []
             if args[:2] == ("quota", "update"):
                 updates.append(args)
                 return {}

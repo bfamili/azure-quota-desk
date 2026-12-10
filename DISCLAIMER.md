@@ -27,9 +27,11 @@ Azure decides whether requests are accepted, approved, rejected, or require manu
 
 The Microsoft.Quota interface does not expose every service's quotas. An exhaustive report means attempting the provider and region catalogs available to the application, not guaranteeing discovery of every Azure limit or every tenant you can potentially access.
 
+Service-specific readers do not provide universal PaaS quota coverage. Inventory counts are not quota usage or headroom. Account/subscription-wide values are not regional and must not be summed across regions. Informational allowances/countdowns are not consumed quota. Detailed Cosmos/registry reads are capped at 25 resources per scope with partial-coverage warnings. Service-API rows are read-only here; use the relevant service Portal/support for changes.
+
 Reports are limited by the current Azure CLI sign-in and cached subscription list, permissions, service/API support, registration, regional availability, connectivity, timeouts, and throttling. Empty, unknown, missing, skipped, blocked, failed, cancelled, or interrupted results must not be interpreted as zero usage, unlimited quota, or complete coverage.
 
-Long-running reports collect different rows at different times. Local history can be stale. Compare identical subscription IDs, providers, region codes, and quota resource names, check UTC collection times, and verify important decisions against current Azure data and service documentation.
+Long-running reports collect different rows at different times. Local history can be stale. Compare identical subscription IDs, providers, region codes, data sources, resource IDs, and metric names/scopes, check UTC collection times, and verify important decisions against current Azure data and service documentation.
 
 An approved quota increase does not reserve or guarantee physical deployment capacity or resource availability.
 
@@ -47,7 +49,7 @@ Do not expose it through a public/private shared proxy, tunnel, shared remote se
 
 Credentials are managed by Azure CLI and Microsoft sign-in; do not share the Azure CLI profile or credential store. The app does not intentionally export Azure access tokens to the browser or workbook. Azure CLI and Azure services may apply their own telemetry, logging, and retention policies.
 
-Local SQLite data and downloaded Excel workbooks can contain subscription names and IDs, tenant IDs, saved selection-set names and region choices, resource quota details, usage, errors, request responses, and timestamps. These are potentially sensitive account and operational metadata. They are not encrypted by the application. Apply appropriate access controls, disk encryption where required, retention, backup, and secure-sharing procedures.
+Local SQLite data and downloaded Excel workbooks can contain subscription names and IDs, tenant IDs, saved selection-set names and region choices, resource names/IDs, quota details, usage, errors, request responses, and timestamps. These are potentially sensitive account and operational metadata. They are not encrypted by the application. Apply appropriate access controls, disk encryption where required, retention, backup, and secure-sharing procedures.
 
 Private history and saved sets default to `%LOCALAPPDATA%\AzureQuotaDesk`, outside the source folder. The `.gitignore` file helps prevent accidental git inclusion; it does not protect a manually copied folder or ZIP. Share only reviewed source files and the supplied demo-only guide. Do not include the private data directory, legacy `.data`, workbooks, screenshots containing account information, CLI profiles, credentials, or other local artifacts.
 

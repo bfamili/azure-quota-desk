@@ -20,6 +20,7 @@ import uuid
 import webbrowser
 
 from activity import Activity, CONTEXT, command_context, current_context
+from paas import PaasReaders, SERVICES
 from reporting import ReportCancelled, ReportError, Reports
 
 
@@ -63,12 +64,20 @@ def az(*args, timeout=180):
         raise AppError("Azure CLI is missing. Install it, then run az login.", 503)
     # Azure CLI uses a .cmd launcher on Windows. Reject shell metacharacters even
     # though subprocess is invoked without shell=True.
-    if any(not re.fullmatch(r"[A-Za-z0-9_./?:=,@+-]+", arg) for arg in args):
+    basic = lambda arg: bool(re.fullmatch(r"[A-Za-z0-9_./?:=,@+-]+", arg))
+    def arm_url(arg):
+        parsed = urlparse(arg)
+        return (parsed.scheme == "https" and parsed.netloc == "management.azure.com" and not parsed.fragment and
+                bool(re.fullmatch(r"[A-Za-z0-9_./?:=,@+%&$~-]+", arg)) and
+                not re.search(r"%(?![0-9a-fA-F]{2})", arg))
+    if any(not basic(arg) and not (i and args[i - 1] == "--url" and arm_url(arg)) for i, arg in enumerate(args)):
         raise AppError("Unsafe Azure CLI argument.")
     bundled_python = Path(executable).parent.parent / "python.exe"
     launcher = [str(bundled_python), "-IBm", "azure.cli"] if (
         executable.lower().endswith(".cmd") and bundled_python.is_file()
     ) else [executable]
+    if executable.lower().endswith(".cmd") and not bundled_python.is_file() and any(not basic(arg) for arg in args):
+        raise AppError("This service URL needs the native Azure CLI Python launcher. Repair the Azure CLI installation.", 503)
     timeout = min(timeout, getattr(CONTEXT, "timeout", timeout))
     cancel = getattr(CONTEXT, "cancel", None)
     process = None
@@ -153,6 +162,7 @@ def quota_row(item, usage, context):
         "available": max(0, limit - used) if limit is not None and used is not None else None,
         "unit": prop.get("unit") or "", "resourceType": prop.get("resourceType"),
         "requestable": prop.get("isQuotaApplicable") is not False and limit is not None,
+        "source": "Microsoft.Quota", "measurementKind": "Quota", "metricScope": "Regional",
     }
 
 
@@ -166,6 +176,7 @@ class QuotaApp:
         self.database.parent.mkdir(parents=True, exist_ok=True)
         self.batch_lock = threading.Lock()
         self.activity = Activity()
+        self.paas = PaasReaders(self, AppError, ReportCancelled, numeric, collection)
         self.catalog_cache = {}
         self.catalog_guard = threading.Lock()
         self.catalog_locks = {}
@@ -293,7 +304,20 @@ class QuotaApp:
 
     def quotas(self, data):
         scope = scope_for(data)
-        limits = collection(self.cli("quota", "list", "--subscription", data["subscription"], "--scope", scope))
+        try:
+            cached_error = self.paas.probe_error(data) if data["provider"] in SERVICES else None
+            if cached_error:
+                raise cached_error
+            limits = collection(self.cli("quota", "list", "--subscription", data["subscription"], "--scope", scope))
+        except AppError as error:
+            if data["provider"] not in SERVICES or error.status in (503, 504) or any(
+                word in str(error).lower() for word in ("aadsts", "az login", "expired", "authentication")
+            ):
+                raise
+            self.paas.probe_error(data, error)
+            return self.paas.read(data, error)
+        if not limits and data["provider"] in SERVICES:
+            return self.paas.read(data)
         warning = None
         try:
             usage = {resource_name(u): u for u in collection(self.cli(
@@ -303,6 +327,10 @@ class QuotaApp:
             usage = {}
             warning = str(error)
         rows = [quota_row(item, usage.get(resource_name(item)), data) for item in limits]
+        if data["provider"] == "Microsoft.Sql":
+            extra = self.paas.read(data)
+            rows.extend(extra["rows"])
+            warning = "\n".join(filter(None, (warning, extra["warning"])))
         return {"rows": rows, "warning": warning}
 
     def history(self):
@@ -328,6 +356,8 @@ class QuotaApp:
         for raw in raw_items:
             if not isinstance(raw, dict):
                 raise AppError("Invalid batch item.")
+            if raw.get("source", "Microsoft.Quota") != "Microsoft.Quota" or raw.get("measurementKind", "Quota") != "Quota":
+                raise AppError("Service-specific usage, inventory and coverage rows are read-only. Use Azure Portal/support.")
             scope = scope_for(raw)
             name = identifier(raw.get("name"))
             limit = raw.get("newLimit")

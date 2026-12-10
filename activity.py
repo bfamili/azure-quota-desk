@@ -42,13 +42,17 @@ class Activity:
                   "provider list": "Discovering providers", "rest --method": "Discovering regions",
                   "account list": "Loading accessible subscriptions", "quota show": "Rechecking current limit",
                   "quota update": "Submitting increase", "provider register": "Registering quota provider",
-                  "quota request": "Reading Azure approval status"}
+                  "quota request": "Reading Azure approval status", "resource list": "Listing selected-region resources",
+                  "cosmosdb list": "Listing Cosmos DB accounts", "acr show-usage": "Reading registry usage"}
         record = {"id": str(uuid.uuid4()), "jobId": context["job_id"], "phase": labels.get(group, group),
                   "scope": args[args.index("--scope") + 1] if "--scope" in args else "",
                   "subscription": args[args.index("--subscription") + 1] if "--subscription" in args else "",
                   "status": "Queued", "started": datetime.now(timezone.utc).isoformat(),
                   "timeout": context["timeout"], "_clock": time.monotonic(), "message": "",
                   "canCancel": not write, "_cancel": context["cancel"]}
+        if args[:2] == ("rest", "--method") and "--url" in args:
+            url = args[args.index("--url") + 1]
+            record["phase"] = "Discovering regions" if "/locations?api-version=" in url else "Reading service usage API"
         acquired = False
         with self.lock:
             self.active[record["id"]] = record

@@ -90,7 +90,7 @@ Each quota command explicitly specifies its subscription so the matching tenant/
 | Run launcher | May install a CLI extension and initiate sign-in | Azure CLI manages its configuration/credentials; app initializes local SQLite data |
 | Connect | Reads the CLI subscription list; no default subscription or region is selected | Browser displays the picker |
 | Choose a subscription | Reads its region/provider catalog, cached for ten minutes | Updates available choices, not quota results |
-| Confirm a quota load | Read-only Azure quota/usage queries for the reviewed scope | Persists a tracked load job and paginated results |
+| Confirm a quota load | Read-only quota, service usage, or resource discovery for the reviewed subscriptions/regions; Cosmos discovery lists subscription accounts to identify replicas | Persists a tracked load job and paginated results |
 | Generate report | Read-only Azure queries | Stores progress/results in SQLite |
 | Download Excel | No new Azure request is required by export itself | Browser saves an account-metadata workbook to its download location |
 | Check Azure request status | Reads Azure request status | Updates the browser display |
@@ -113,7 +113,7 @@ The region catalog is loaded for the first explicitly selected subscription. Oth
 
 Before each load or report, review the exact subscription IDs, region codes, providers, and scope count in the confirmation dialog. That snapshot is immutable for the running job; editing the workspace affects only the next job.
 
-When comparing with Azure Portal, match **subscription ID + provider + region code + quota resource name**. For example, East US and Southeast Asia have independent storage-account usage. A successful row for one subscription does not cancel out a registration error for another.
+When comparing with Azure Portal, match **subscription ID + provider + region code + data source + resource ID + metric name**, and inspect the metric's scope and units. For example, East US and Southeast Asia have independent storage-account usage, but an account-wide metric can repeat across replica regions. A successful row for one subscription does not cancel out a registration error for another.
 
 If a selected subscription needs `Microsoft.Quota` registration, obtain authorization before using the explicit registration action. Registration can take several minutes and can fail under your organization's policy. Retry the scan only after it completes.
 
@@ -167,9 +167,21 @@ The default provider picker has friendly service names and search aliases:
 | Service Bus | `Microsoft.ServiceBus` |
 | Azure Container Registry / ACR | `Microsoft.ContainerRegistry` |
 
-Only the first five are initially selected. **Reset to quota-supported defaults** returns to those five. Additional common services are convenient discovery choices, not a promise that `az quota` supports their limits. Coverage caveats are shown before selection; failures become workbook gaps. Cosmos DB is known unsupported by this interface and is reported without making a quota API call. Use Azure Portal, current service documentation, service-specific usage tooling, or support for unsupported limits.
+Only the first five are initially selected. **Reset to quota-supported defaults** returns to those five. Additional common services use read-only PaaS fallbacks if `az quota` is unsupported or empty. SQL always supplements generic quota data with regional service usage. Failures remain coverage gaps, not unlimited quota.
 
-This is not a deployed-resource inventory or SKU-sizing calculator. App Service/Function app instance counts, SQL tiers/pools, Redis sizes, workspace counts, and similar planning-sheet values do not automatically correspond to adjustable quota resource names. Databricks may also depend on Compute VM-family quotas.
+SQL uses the regional subscription-usage endpoint with API version `2025-01-01`, preserving returned metric names/labels. SQLDB/DW regional vCores are not SQL MI vCores. Missing MI-specific vCore metrics create a visible gap; verify MI quotas per hardware generation in Portal/support. Redis/Managed Redis return selected-region resource counts only when the quota API cannot report limits.
+
+For an MI check, select the intended subscriptions/regions and only **SQL / Managed Instance**, review and load, then search results for **ManagedInstance**. Inspect returned Standard, Premium, and Memory Optimized vCore quota rows where available. Download Excel from the same job. A numeric service-API limit does not enable an in-app increase; use service Portal/support.
+
+SQL countdowns and remaining free allowances are marked **Informational**, not consumed quota. They have no available-capacity calculation or utilization percentage and do not enter high-usage alerts. `FreeLimitQuota` is subscription-wide, not regional; do not sum it across regions.
+
+Cosmos DB uses account usage API `2025-04-15` after discovering accounts in the selected primary/replica region. The metric scope is explicitly account-wide, not regional, and must not be summed across regions. MongoDB vCore cluster counts are separate. ACR uses per-registry `az acr show-usage`. Other listed PaaS services currently provide region-filtered resource counts, not inferred limits.
+
+Every fallback row is read-only. Source, measurement kind, resource identity, metric scope and coverage notes appear in the table and Excel. Unknown, negative, nonnumeric or ambiguous limits are not unlimited. A non-SQL service usage limit of zero is conservatively shown as Unknown; SQL's explicitly returned zero boundary is retained. At most 25 Cosmos accounts/registries get detailed usage per scope, with a partial-coverage warning when capped. Inventory counts still cover all returned matching resources. Resource discovery/usage honors cancellation and existing CLI timeouts.
+
+References and exact coverage are in [PaaS coverage](../README.md#paas-quota-usage-and-inventory-coverage). Common-provider selection does not promise full SKU or subscription quota support.
+
+Inventory fallbacks cover the listed resource types, not a complete deployed-resource inventory or SKU-sizing calculator. App Service/Function app instance counts, SQL tiers/pools, Redis sizes, workspace counts, and similar planning-sheet values do not automatically correspond to adjustable quota resource names. Databricks may also depend on Compute VM-family quotas.
 
 ## Jobs, progress, and stopping work
 
@@ -193,7 +205,7 @@ For a fast initial test, choose one subscription, one region, and Storage or Com
 
 Use Select shown with no filter to choose all listed subscriptions/regions if intended. Separate advanced report checkboxes opt into every region or every provider namespace discovered per selected subscription; both are off by default. Logical/global regions may be included in discovery mode. Disabled subscriptions are recorded but not queried.
 
-Review the scope count before starting. Explicit lists have a fixed planned count; discovery-mode counts grow as catalogs are discovered. Exhaustive mode can involve millions of combinations, take hours or days, and encounter throttling. Unsupported scopes are reported. Missing Microsoft.Quota registration can block the remaining subscription scopes; an aggregate blocker records the affected count.
+Review the scope count before starting. Explicit lists have a fixed planned count; discovery-mode counts grow as catalogs are discovered. Exhaustive mode can involve millions of combinations, take hours or days, and encounter throttling. Unsupported scopes are reported. Missing Microsoft.Quota registration blocks remaining quota-only scopes; an aggregate blocker records the affected count, while independent PaaS fallbacks can continue.
 
 At most two scope workers run for a job, and at most four CLI commands run concurrently across the app. Downloading during collection produces a partial workbook. A load job already has an Excel download; do not launch a duplicate report just to export loaded results.
 
@@ -201,7 +213,7 @@ At most two scope workers run for a job, and at most four CLI commands run concu
 | --- | --- |
 | Summary | Job status, settings, counts, timing, and interpretation/coverage notes |
 | Subscriptions | Subscription/tenant IDs, Azure state, scan state, and catalog counts |
-| Quotas | Region-scoped usage, limit, available quota, percentage, eligibility, and collection time |
+| Quotas | Usage, limit, available quota, percentage where meaningful, eligibility, collection time, source, measurement kind, resource identity, metric scope, and coverage notes |
 | Scope coverage | Read outcomes, errors/warnings, and aggregate blocked-scope counts |
 | Errors and gaps | Unsupported, failed, empty, skipped, blocked, or incomplete coverage |
 | Discovered catalog | Region and provider catalogs used for each discovered subscription |
@@ -217,7 +229,7 @@ Large sheets split at Excel's row limit. Numeric blanks mean unknown/not returne
 | Cancelled / Interrupted | Partial results only; unscanned scopes are not zero or unlimited |
 | Failed | Discovery or a job-level operation failed; inspect the message and any partial workbook |
 
-Reports are saved locally and survive restarts, but interrupted collection is not automatically resumed. Start a new report if you need a fresh scan.
+Reports are saved locally and survive restarts, but interrupted collection is not automatically resumed. Old reports are not backfilled with newly added PaaS readers or fields. Start a new scoped load/report if you need fresh service usage; View results only opens historical data.
 
 ## Privacy, storage, and cleanup
 
@@ -245,13 +257,13 @@ From the source folder, build a separate staging folder from an explicit file al
 $source = (Get-Location).Path
 $stage = Join-Path $env:TEMP ("AzureQuotaDesk-source-" + [guid]::NewGuid().ToString('N'))
 $files = @(
-    'app.py', 'activity.py', 'reporting.py', 'excel.py', 'start.ps1',
+    'app.py', 'activity.py', 'paas.py', 'reporting.py', 'excel.py', 'start.ps1',
     'README.md', 'DISCLAIMER.md', '.gitignore',
     'static\index.html', 'static\app.js', 'static\selection.js', 'static\styles.css',
     'docs\OPERATIONS.md',
     'docs\Azure-Quota-Desk-Quick-Start.docx',
     'tests\test_app.py', 'tests\test_browser.py',
-    'tests\test_reporting.py', 'tests\test_activity.py',
+    'tests\test_reporting.py', 'tests\test_activity.py', 'tests\test_paas.py',
     'tests\browser_smoke.mjs', 'tests\selection.test.mjs'
 )
 foreach ($file in $files) {
@@ -282,6 +294,11 @@ Your friend should extract to a new folder, install the prerequisites, run `.\st
 | `MissingRegistration... Microsoft.Quota` | Obtain permission, explicitly register the provider for that subscription, wait, and retry |
 | `AuthorizationFailed` / forbidden | Ask your administrator for the specific necessary role; do not assume a visible row grants write access |
 | Unsupported provider, bad request, or empty quotas | Record as a coverage gap; use current service-specific docs or Azure Portal, not an unlimited-capacity assumption |
+| SQLDB limits appear but MI quota is missing | Search for MI-specific vCore quota rows and the coverage note; SQLDB/DW and free MI vCore-hour allowances do not establish MI hardware-generation quota |
+| Redis shows a resource count and Unknown limit | Inventory is not quota usage/headroom. Verify actual service/SKU limits through current service documentation or Portal/support |
+| The same Cosmos usage appears in multiple regions | Inspect resource ID and Account-wide metric scope; a multi-region account is not a separate regional quota in each row |
+| Numeric PaaS limit cannot be selected for an increase | Service-API and inventory rows are intentionally read-only; use service Portal/support |
+| New PaaS fields are absent from an old report | Start a new scoped job; opening or downloading saved results never rescans or backfills them |
 | CLI extension missing or command not recognized | Run `az extension add --name quota`; review CLI/extension compatibility with current Microsoft docs |
 | Slow report or throttling | Narrow selected subscriptions, regions, and providers, inspect command activity, and cancel if needed |
 | Unrelated subscription in a scope | Check selected/hidden counts; use Only matches or Clear all, then review the complete subscription-ID list before starting |
@@ -312,6 +329,7 @@ Source map:
 | --- | --- |
 | `app.py` | Loopback HTTP server, API guards, Azure CLI commands, and batch processing |
 | `activity.py` | Command concurrency, context, timing, activity history, and cancellation signals |
+| `paas.py` | CLI-first PaaS fallback, SQL/Cosmos/ACR usage, regional inventory, source and coverage normalization |
 | `reporting.py` | Persisted report collection, progress, cancellation, and workbook data |
 | `excel.py` | Streamed XLSX packaging and row-limit splitting |
 | `static` | Browser interface, shared multi-selection model, styling, paginated results, job control, and review workflows |

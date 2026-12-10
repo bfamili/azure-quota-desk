@@ -6,6 +6,7 @@ import threading
 import uuid
 
 from excel import write_workbook
+from paas import SERVICES
 
 
 COMMON_PROVIDERS = [
@@ -252,25 +253,28 @@ class Reports:
                         {"subscription": subscription["id"], "subscriptionName": subscription["name"],
                          "tenantId": subscription.get("tenantId"), "provider": provider,
                          "region": region["name"], "regionLabel": region["label"],
-                         "_unavailable": "Cosmos DB / MongoDB quotas are not supported by this Microsoft.Quota API. Use Azure Portal or service-specific tooling; no quota request was issued."
-                         if provider == "Microsoft.DocumentDB" else
-                         "Selected region is not advertised for this subscription; not queried."
+                         "_unavailable": "Selected region is not advertised for this subscription; not queried."
                          if region["name"] not in available_regions else
                          "Selected provider is not in this subscription's catalog; not queried."
-                         if provider not in set(catalog["providers"]) | set(COMMON_PROVIDERS) else ""}
+                         if provider not in set(catalog["providers"]) | set(COMMON_PROVIDERS) | set(SERVICES) else ""}
                         for provider in providers for region in regions
                     )
                     first = next(contexts)
                     error = self.read_scope(meta, first)
-                    if error and "MissingRegistration" in error and "Microsoft.Quota" in error:
-                        if count > 1:
+                    missing_registration = bool(error and "MissingRegistration" in error and "Microsoft.Quota" in error)
+                    fallback_count = 0
+                    if missing_registration:
+                        fallback_count = len(regions) * sum(provider in SERVICES for provider in providers)
+                        fallback_count -= int(first["provider"] in SERVICES)
+                        blocked = count - 1 - fallback_count
+                        if blocked:
                             self.store_scope(
                                 meta, {**first, "region": "*", "regionLabel": "All remaining regions", "provider": "*"},
-                                "Blocked", "Remaining scopes were not queried: Microsoft.Quota registration is missing. " + error,
-                                affected=count - 1,
+                                "Blocked", "Remaining quota-only scopes were not queried: Microsoft.Quota registration is missing. Service-specific fallbacks may continue. " + error,
+                                affected=blocked,
                             )
-                        status = "Blocked"
-                    else:
+                        contexts = (context for context in contexts if context["provider"] in SERVICES)
+                    if not missing_registration or fallback_count:
                         # Submit at most two futures, rather than queueing millions
                         # of combinations for an exhaustive account-wide report.
                         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -290,6 +294,8 @@ class Reports:
                                     for future in done:
                                         future.result()
                         status = "Cancelled" if self.cancel_event.is_set() else "Scanned"
+                    else:
+                        status = "Blocked"
                     self.store_subscription(
                         meta["id"], subscription, reportStatus=status, regions=regions,
                         providers=providers, regionCount=len(regions), providerCount=len(providers),
@@ -319,14 +325,16 @@ class Reports:
         if offset < 0 or not 1 <= limit <= 200:
             raise ReportError("Invalid result page.")
         query = str(params.get("q", ""))[:200].strip()
-        high = """(json_extract(data,'$.usage') IS NOT NULL AND
+        high = """(json_extract(data,'$.utilizationApplicable') IS NOT 0 AND
+                   json_extract(data,'$.usage') IS NOT NULL AND
                    ((json_extract(data,'$.limit') > 0 AND
                      json_extract(data,'$.usage') >= 0.8 * json_extract(data,'$.limit'))
                     OR (json_extract(data,'$.limit') = 0 AND json_extract(data,'$.usage') > 0)))"""
         where, values = "report_id=?", [report_id]
         if query:
             escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            fields = ("label", "name", "subscriptionName", "subscription", "provider", "region", "regionLabel")
+            fields = ("label", "name", "subscriptionName", "subscription", "provider", "region", "regionLabel",
+                      "source", "measurementKind", "resourceName")
             where += " AND (" + " OR ".join(f"json_extract(data,'$.{field}') LIKE ? ESCAPE '\\'" for field in fields) + ")"
             values += [f"%{escaped}%"] * len(fields)
         if params.get("high") == "1":
@@ -373,10 +381,12 @@ class Reports:
                        for key, value in meta.items()]
             summary += [
                 ("Coverage", "Only the subscriptions, regions, providers and quota-name filter in settings are included. Explicit selections are never expanded. All mode discovers catalogs per subscription; common mode covers five configured quota providers."),
-                ("Completeness", "Only quotas exposed by az quota are returned. Unsupported services, authorization errors, missing registration and unscanned scopes are coverage gaps, not unlimited quota."),
+                ("Completeness", "az quota is tried first, with read-only SQL regional usage, Cosmos account usage, ACR usage and PaaS inventory fallbacks. Inventory is not quota. Unsupported limits, errors and unscanned scopes are gaps, not unlimited quota."),
                 ("Unknown values", "Blank numeric cells mean unknown or not returned, never zero or unlimited."),
                 ("Point in time", "A long-running report is not an atomic snapshot of Azure. Each quota row includes its collection time in UTC."),
-                ("Comparison key", "Subscription ID + provider + region code + quota resource name. Compare identical keys with Azure Portal."),
+                ("Comparison key", "Subscription ID + provider + region code + data source + resource ID + metric name. Compare identical keys and metric scopes with Azure Portal."),
+                ("PaaS scopes", "Cosmos account metrics are account-wide, not regional; SQL FreeLimitQuota is subscription-wide. Do not sum non-regional values across regions. Detailed Cosmos/ACR usage is capped at 25 resources per scope, with explicit partial-coverage warnings."),
+                ("Informational values", "Remaining allowances and countdowns are not consumed quota. They have no available-capacity calculation or utilization percentage and are excluded from high-usage alerts."),
                 ("Blocked scope rows", "An aggregate wildcard row represents remaining scopes blocked by missing Microsoft.Quota registration. Affected scopes is the count, not the number of Azure calls."),
                 ("Permissions", "API eligibility is not proof of permission to request increases. Azure enforces your account's roles."),
                 ("Common-mode providers", ", ".join(COMMON_PROVIDERS)),
@@ -388,11 +398,15 @@ class Reports:
 
             def quota_rows():
                 for r in records("report_quotas"):
-                    percent = 100 * r["usage"] / r["limit"] if r.get("usage") is not None and r.get("limit", 0) else None
+                    percent = (100 * r["usage"] / r["limit"]
+                               if r.get("utilizationApplicable", True) and r.get("usage") is not None and r.get("limit", 0)
+                               else None)
                     yield [r.get("subscriptionName"), r.get("subscription"), r.get("tenantId"),
                            r.get("provider"), r.get("regionLabel"), r.get("region"), r.get("label"),
                            r.get("name"), r.get("usage"), r.get("limit"), r.get("available"), percent,
-                           r.get("unit"), "API eligible" if r.get("requestable") else "Not API eligible", r.get("capturedAt")]
+                           r.get("unit"), "API eligible" if r.get("requestable") else "Not API eligible", r.get("capturedAt"),
+                           r.get("source", "Microsoft.Quota"), r.get("measurementKind", "Quota"),
+                           r.get("resourceName"), r.get("resourceId"), r.get("metricScope", "Regional"), r.get("message")]
 
             scope_headers = ["Subscription name", "Subscription ID", "Provider", "Region name", "Region code",
                              "Status", "Quota rows", "Affected scopes", "Collected UTC", "Message"]
@@ -423,7 +437,8 @@ class Reports:
                 ("Subscriptions", sub_headers, sub_rows),
                 ("Quotas", ["Subscription name", "Subscription ID", "Tenant ID", "Provider", "Region name",
                             "Region code", "Quota name", "Quota resource name", "Usage", "Limit",
-                            "Available", "Usage (%)", "Unit", "Request eligibility", "Collected UTC"], quota_rows()),
+                            "Available", "Usage (%)", "Unit", "Request eligibility", "Collected UTC",
+                            "Data source", "Measurement kind", "Resource name", "Resource ID", "Metric scope", "Coverage / next step"], quota_rows()),
                 ("Scope coverage", scope_headers, (scope_row(r) for r in records("report_scopes"))),
                 ("Errors and gaps", scope_headers, issues()),
                 ("Discovered catalog", ["Subscription name", "Subscription ID", "Type", "Code", "Display name"], coverage_rows()),

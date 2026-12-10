@@ -84,7 +84,7 @@ try {
     await evaluate(`searchPicker('providers',${JSON.stringify(name)})`);
     assert.equal(await evaluate(`Boolean(document.querySelector('#providersList [data-value="${id}"]'))`), true, name);
   }
-  assert.equal(await evaluate("document.querySelector('#providersList').textContent.includes('Not supported')"), true);
+  assert.equal(await evaluate("document.querySelector('#providersList').textContent.includes('Account usage API')"), true);
   await evaluate("searchPicker('providers','')");
   assert.equal(await evaluate("document.querySelectorAll('#providersList [aria-selected=true]').length"), 5);
   await evaluate(`
@@ -225,6 +225,16 @@ try {
   await evaluate("document.getElementById('stopReads').click()");
   await until(`(async()=> (await testApi('reports')).find(j=>j.id==='${stopAll.id}').status==='Cancelled')()`);
   await until("(async()=> (await testApi('activity')).active.length === 0)()");
+  await evaluate(`
+    searchPicker('providers',''); pick('providers','Microsoft.Sql');
+    document.getElementById('scan').click(); document.getElementById('startScope').click();
+  `);
+  await until("document.getElementById('quotaRows').textContent.includes('Regional vCore quota for SQLDB')");
+  assert.equal(await evaluate("document.getElementById('quotaRows').textContent.includes('NOT SQL MI quota')"), true);
+  assert.equal(await evaluate("document.getElementById('quotaRows').textContent.includes('Microsoft.Sql subscription usages API')"), true);
+  assert.equal(await evaluate("document.getElementById('highCount').textContent"), "0");
+  assert.equal(await evaluate("document.getElementById('quotaRows').textContent.includes('100% used')"), false);
+  assert.equal(await evaluate("document.querySelectorAll('#quotaRows input:not(:disabled)').length"), 0);
   assert.deepEqual(errors, []);
   console.log("Browser flow passed: no hidden default, searchable ranges, exact scope reports, partial errors, batching, saved jobs, Excel download, live progress and in-flight cancellation.");
 } finally {
